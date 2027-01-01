@@ -201,41 +201,6 @@ header h1 {
     color: #ef4444;
 }
 
-/* Demo Section */
-.demo-section {
-    text-align: center;
-    margin-bottom: 2rem;
-}
-
-.demo-section h2 {
-    font-size: 1.25rem;
-    margin-bottom: 1rem;
-    color: var(--text-muted);
-}
-
-.demo-buttons {
-    display: flex;
-    gap: 1rem;
-    justify-content: center;
-    flex-wrap: wrap;
-}
-
-.demo-btn {
-    padding: 0.75rem 1.5rem;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background: var(--surface);
-    color: var(--text);
-    cursor: pointer;
-    transition: all 0.2s ease;
-    font-size: 1rem;
-}
-
-.demo-btn:hover {
-    background: var(--primary);
-    border-color: var(--primary);
-}
-
 /* Result Section */
 .result-section {
     background: var(--surface);

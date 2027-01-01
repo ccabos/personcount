@@ -1,253 +1,112 @@
-# Architecture Documentation
+# Architecture
 
 ## Overview
 
-The Person Counter is a Python-based tool that uses YOLO (You Only Look Once) deep learning models to detect and count people in images, specifically designed for orchestra and audience photography.
-
-## System Architecture
+Four front ends share one counting method:
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                         User Interface                          │
-│  ┌─────────────────────┐      ┌─────────────────────────────┐  │
-│  │   CLI (argparse)    │      │    Python API (import)      │  │
-│  └──────────┬──────────┘      └──────────────┬──────────────┘  │
-└─────────────┼────────────────────────────────┼──────────────────┘
-              │                                │
-              ▼                                ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                      PersonCounter Class                         │
-│  ┌──────────────────────────────────────────────────────────┐   │
-│  │  • count_persons()           - Single image counting      │   │
-│  │  • count_persons_in_directory() - Batch processing        │   │
-│  │  • visualize_result()        - Generate annotated images  │   │
-│  └──────────────────────────────────────────────────────────┘   │
-└─────────────────────────────┬───────────────────────────────────┘
-                              │
-                              ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                    YOLO Model Layer (Ultralytics)                │
-│  ┌──────────────────────────────────────────────────────────┐   │
-│  │  • Model Loading (yolov8n/s/m/l/x.pt)                     │   │
-│  │  • Inference Engine                                       │   │
-│  │  • Bounding Box Detection                                 │   │
-│  │  • Confidence Scoring                                     │   │
-│  └──────────────────────────────────────────────────────────┘   │
-└─────────────────────────────┬───────────────────────────────────┘
-                              │
-                              ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                      Image Processing Layer                      │
-│  ┌────────────────┐  ┌────────────────┐  ┌────────────────┐    │
-│  │    OpenCV      │  │     PIL        │  │    NumPy       │    │
-│  │  (cv2)         │  │   (Pillow)     │  │                │    │
-│  │  - Image I/O   │  │  - Format      │  │  - Array ops   │    │
-│  │  - Annotation  │  │    handling    │  │  - Data manip  │    │
-│  └────────────────┘  └────────────────┘  └────────────────┘    │
-└─────────────────────────────────────────────────────────────────┘
+CLI / Python API   REST API          HF Space             Web page
+person_counter.py  api_server.py     huggingface/app.py   docs/app.js
+        │               │                   │                  │
+        └───────┬───────┘                   │            docs/detector.js
+                │                           │            docs/worker.js (ONNX)
+                ▼                           ▼                  ▼
+          orchestra.py   ══ copy ══  huggingface/      docs/orchestra.js
+                                     orchestra.py      (JavaScript port)
 ```
 
-## Component Details
+The method knows nothing about YOLO. It receives a function
+`predict(images, input_size) -> [(boxes, scores), ...]` and only does geometry, so it
+can be tested without a model.
 
-### 1. PersonCounter Class (`person_counter.py:22-142`)
+Two duplicates are deliberate: the Space only contains the `huggingface/` folder, and the
+web page needs JavaScript. `tests/test_orchestra.py` checks that the Python copies are
+identical, `tests/test_web.py` checks that the port returns the same results.
 
-The main class that orchestrates person detection.
+## Counting method (`orchestra.py`)
 
-#### Attributes
+| Step | Function | Purpose |
+|------|----------|---------|
+| 1 | `estimate_person_height` | One pass over the whole photo at 1920 px. The 85th percentile of the box heights is the height of a fully visible person. |
+| 2 | `tile_grid` | Tiles of 3.4 person heights, overlapping by 1.15, each scaled to 1024 px. A person is then about 300 px tall, whatever the photo looks like. |
+| 3 | `drop_cut_boxes` | Discards boxes that end at an inner tile edge. The overlap guarantees that a neighbouring tile shows the whole person. |
+| 4 | `head_nms` | Merges duplicates by comparing head regions. |
+| 5 | `find_stage_group` | Separates stage and audience. |
 
-| Attribute | Type | Description |
-|-----------|------|-------------|
-| `model` | `YOLO` | Loaded YOLO model instance |
-| `confidence` | `float` | Minimum confidence threshold (0.0-1.0) |
-| `PERSON_CLASS_ID` | `int` | COCO class ID for "person" (0) |
+### Why compare heads?
 
-#### Methods
+Musicians sitting behind each other overlap by more than half, but their heads do not.
+Two detections of one person share the head, but often differ at the lower edge (music
+stand, instrument). Ordinary NMS on whole boxes gets both cases wrong.
 
-```python
-class PersonCounter:
-    def __init__(self, model_name: str, confidence: float)
-    def count_persons(self, image_path: str, save_output: bool) -> dict
-    def count_persons_in_directory(self, directory: str, ...) -> list
-    def visualize_result(self, image_path: str, ...) -> np.ndarray
-```
+### How stage and audience are separated
 
-### 2. YOLO Integration
+1. People are neighbours if their heads are at most 1.15 person heights apart.
+2. Neighbours are connected only if they share another neighbour. A single person standing
+   in the gap therefore does not connect stage and audience.
+3. The stage is the group with the most weight near the image centre.
+4. Further groups join if they have enough contacts to the stage (0.2 per person).
+5. One or two people standing apart (percussion, soloists) join if the stage is within
+   2 person heights and nearer than the audience.
 
-The system uses Ultralytics YOLOv8, which provides:
+Grouping also uses weak detections (confidence 0.1 and up), otherwise the stage falls apart
+where a musician was detected with low confidence. They are not counted.
 
-- **Pre-trained Models**: Trained on COCO dataset (80 classes)
-- **Person Detection**: Class ID 0 in COCO corresponds to "person"
-- **Multiple Model Sizes**: Trade-off between speed and accuracy
+Limits: people on stage who are far from the ensemble are assigned to the audience, and the
+method assumes that the stage is roughly in the centre of the photo.
 
-```
-Model Performance Comparison:
-┌──────────┬───────────┬──────────┬─────────────┐
-│ Model    │ Size (MB) │ Speed    │ mAP@50      │
-├──────────┼───────────┼──────────┼─────────────┤
-│ yolov8n  │ 6.3       │ Fastest  │ 37.3        │
-│ yolov8s  │ 21.5      │ Fast     │ 44.9        │
-│ yolov8m  │ 49.7      │ Medium   │ 50.2        │
-│ yolov8l  │ 83.7      │ Slow     │ 52.9        │
-│ yolov8x  │ 130.5     │ Slowest  │ 53.9        │
-└──────────┴───────────┴──────────┴─────────────┘
-```
+## Strategies of `PersonCounter`
 
-### 3. Data Flow
+| Strategy | Description |
+|----------|-------------|
+| `orchestra` (default) | The method above |
+| `full` | One YOLO pass over the whole image at 640 px, for small groups |
+| `sahi` | Fixed tiles via the SAHI library, kept for comparison |
 
-```
-Input Image
-    │
-    ▼
-┌─────────────────┐
-│ Load & Validate │
-│  (Path check)   │
-└────────┬────────┘
-         │
-         ▼
-┌─────────────────┐
-│ YOLO Inference  │
-│ • Preprocess    │
-│ • Forward pass  │
-│ • NMS filtering │
-└────────┬────────┘
-         │
-         ▼
-┌─────────────────┐
-│ Filter Results  │
-│ • class == 0    │
-│ • conf >= thresh│
-└────────┬────────┘
-         │
-         ▼
-┌─────────────────┐
-│ Extract Data    │
-│ • Bounding boxes│
-│ • Confidences   │
-│ • Count         │
-└────────┬────────┘
-         │
-         ▼
-┌─────────────────┐
-│ Output          │
-│ • JSON result   │
-│ • Annotated img │
-└─────────────────┘
-```
-
-### 4. Output Format
-
-#### Single Image Result
+### Result
 
 ```python
 {
     "image_path": "/path/to/image.jpg",
-    "person_count": 42,
-    "confidences": [0.95, 0.87, 0.92, ...],
+    "person_count": 42,                          # counted people
+    "confidences": [0.95, 0.87, ...],
     "bounding_boxes": [[x1, y1, x2, y2], ...],
-    "output_path": "/path/to/image_counted.jpg"  # if save_output=True
+    "stage_count": 42,                           # None unless strategy is "orchestra"
+    "audience_count": 130,
+    "audience_boxes": [[x1, y1, x2, y2], ...],   # empty with stage_only=False
+    "output_path": "/path/to/image_counted.jpg", # if save_output=True
+    "strategy": "orchestra",
+    "used_sahi": False,
 }
 ```
 
-#### Batch Processing Result
+In a directory run, images that fail have an `error` entry instead.
 
-```python
-[
-    {"image_path": "img1.jpg", "person_count": 15, ...},
-    {"image_path": "img2.jpg", "person_count": 23, ...},
-    {"image_path": "img3.jpg", "error": "File not found"}
-]
-```
+## REST API (`api_server.py`)
 
-## Design Decisions
+`POST /api/detect` takes an image as `image` and these parameters: `model`, `confidence`,
+`strategy`, `stage_only`, `stage_distance`, `annotate`, `slice_size`, `slice_overlap`.
 
-### 1. Why YOLOv8?
+## Web page (`docs/`)
 
-- **Accuracy**: State-of-the-art object detection
-- **Speed**: Real-time capable inference
-- **Ease of Use**: Simple Python API via Ultralytics
-- **Flexibility**: Multiple model sizes for different use cases
+- `app.js`: user interface
+- `orchestra.js`: port of the counting method
+- `detector.js`: loads the model and distributes image sections to workers
+- `worker.js`: runs YOLO with ONNX Runtime Web
 
-### 2. Why Filter to Person Class Only?
+With WebGPU there is one worker. Without it, several workers run in parallel, because
+GitHub Pages does not send the headers that multithreaded WebAssembly needs.
 
-```python
-results = self.model(image, classes=[self.PERSON_CLASS_ID])
-```
+All detections from 5 % confidence are kept. Moving the slider or switching between stage
+and everyone only filters them again and does not run the model.
 
-- Reduces false positives from other objects
-- Improves processing speed
-- Focuses on the specific use case
+The models in `docs/models/` are created by `export_web_models.py`.
 
-### 3. Confidence Threshold
+## Tests
 
-Default: `0.25` (25%)
-
-- Lower threshold: More detections, more false positives
-- Higher threshold: Fewer detections, fewer false positives
-- Recommended for crowded scenes: `0.3-0.4`
-
-## Error Handling
-
-```python
-# File validation
-if not image_path.exists():
-    raise FileNotFoundError(f"Image not found: {image_path}")
-
-# Directory validation
-if not directory.is_dir():
-    raise NotADirectoryError(f"Directory not found: {directory}")
-
-# Graceful batch processing
-try:
-    result = self.count_persons(image_file)
-except Exception as e:
-    results.append({"image_path": str(image_file), "error": str(e)})
-```
-
-## Performance Considerations
-
-### Memory Usage
-
-- Model loading: 50-500 MB depending on model size
-- Image processing: Proportional to image resolution
-- Batch processing: Sequential to avoid memory spikes
-
-### Optimization Tips
-
-1. **Use smaller models** for preview/testing
-2. **Resize large images** before processing
-3. **Process in batches** rather than loading all images
-
-## File Structure
-
-```
-personcount/
-├── person_counter.py      # Main module
-├── create_test_images.py  # Test image generator
-├── requirements.txt       # Dependencies
-├── README.md              # User documentation
-├── docs/
-│   └── ARCHITECTURE.md    # This file
-├── tests/
-│   ├── __init__.py
-│   ├── test_person_counter.py
-│   └── conftest.py        # Pytest fixtures
-└── test_images/           # Generated test images
-```
-
-## Dependencies
-
-| Package | Purpose | Version |
-|---------|---------|---------|
-| ultralytics | YOLO implementation | >= 8.0.0 |
-| opencv-python | Image I/O & annotation | >= 4.8.0 |
-| Pillow | Image format handling | >= 10.0.0 |
-| numpy | Array operations | >= 1.24.0 |
-| pytest | Unit testing | >= 7.0.0 |
-
-## Future Improvements
-
-1. **GPU Acceleration**: Automatic CUDA detection
-2. **Video Support**: Frame-by-frame processing
-3. **Pose Estimation**: Distinguish seated vs standing
-4. **Crowd Density**: Heat map visualization
-5. **API Server**: REST API for web integration
+| File | Needs |
+|------|-------|
+| `tests/test_orchestra.py` | NumPy |
+| `tests/test_web.py` | Node.js, skipped without it |
+| `tests/test_person_counter_mock.py` | ultralytics, flask, no weights |
+| `tests/test_person_counter.py` | downloads YOLO weights |

@@ -373,11 +373,11 @@ def fake_orchestra_model(people):
 class TestOrchestraStrategy:
     """Tests für das Standardverfahren (Bühne und Publikum getrennt)."""
 
-    # Drei Musiker nahe der Mitte, zwei Zuschauer weit oben links (Bild 640x480).
+    # Drei Musiker nahe der Mitte, drei Zuschauer weit oben links (Bild 640x480).
     # Die Personen sind so groß, dass eine Kachel das ganze Bild abdeckt.
     PEOPLE = [
         [200, 220, 290, 420], [300, 220, 390, 420], [400, 220, 490, 420],
-        [5, 5, 30, 60], [35, 5, 60, 60],
+        [5, 5, 30, 60], [35, 5, 60, 60], [65, 5, 90, 60],
     ]
 
     @pytest.fixture
@@ -392,13 +392,13 @@ class TestOrchestraStrategy:
         assert result["strategy"] == "orchestra"
         assert result["person_count"] == 3
         assert result["stage_count"] == 3
-        assert result["audience_count"] == 2
+        assert result["audience_count"] == 3
         assert len(result["bounding_boxes"]) == len(result["confidences"]) == 3
-        assert len(result["audience_boxes"]) == 2
+        assert len(result["audience_boxes"]) == 3
 
     def test_can_count_everyone(self, counter_class, temp_image):
         result = counter_class(stage_only=False).count_persons(temp_image)
-        assert result["person_count"] == 5
+        assert result["person_count"] == 6
         assert result["stage_count"] == 3
         assert result["audience_boxes"] == []
 
@@ -438,12 +438,12 @@ class TestApi:
     def test_detect_returns_stage_and_audience(self, client, temp_image):
         data = self.post(client, temp_image).get_json()
         assert data["person_count"] == data["stage_count"] == 3
-        assert data["audience_count"] == 2
+        assert data["audience_count"] == 3
         assert data["annotated_image"].startswith("data:image/jpeg;base64,")
 
     def test_detect_everyone(self, client, temp_image):
         data = self.post(client, temp_image, "?stage_only=false&annotate=false").get_json()
-        assert data["person_count"] == 5
+        assert data["person_count"] == 6
         assert "annotated_image" not in data
 
     def test_invalid_options(self, client, temp_image):

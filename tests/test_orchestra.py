@@ -87,6 +87,21 @@ class TestStageGroup:
         mask = orchestra.find_stage_group(stage + [person(600, 650)], 2000, 1500)
         assert mask.all()
 
+    def test_soloist_standing_apart_belongs_to_the_nearer_side(self):
+        stage, audience = self.stage(), self.audience()
+        soloists = [person(530, 750), person(1420, 750), person(1420, 790)]
+        usher = [person(1400, 535)]  # näher am Publikum als an der Bühne
+        mask = orchestra.find_stage_group(stage + soloists + audience + usher, 2000, 1500)
+        assert mask[:len(stage) + len(soloists)].all()
+        assert not mask[len(stage) + len(soloists):].any()
+
+    def test_row_of_people_apart_from_the_stage_is_not_counted(self):
+        stage = self.stage()
+        row = [person(1430, 650 + 70 * r) for r in range(4)]
+        mask = orchestra.find_stage_group(stage + row, 2000, 1500)
+        assert mask[:len(stage)].all()
+        assert not mask[len(stage):].any()
+
     def test_empty(self):
         assert len(orchestra.find_stage_group([], 2000, 1500)) == 0
 

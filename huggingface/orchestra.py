@@ -39,6 +39,10 @@ BODY_IOU = 0.8
 GROUP_DISTANCE = 1.15
 # ... und Gruppen verschmelzen erst ab so vielen Kontakten pro Person
 GROUP_CONTACT = 0.2
+# Wer allein oder zu zweit steht (Schlagwerk, Solisten), gehört bis zu dieser Entfernung
+# in Personenhöhen zur Bühne, sofern das Publikum weiter weg ist
+LONER_DISTANCE = 2.0
+LONER_GROUP = 2
 
 # Für die Gruppenbildung zählen auch schwache Detektionen, sonst reißt die Bühne
 # an Stellen auseinander, an denen ein Musiker nur unsicher erkannt wurde
@@ -171,7 +175,8 @@ def find_stage_group(
     Deshalb werden zuerst nur Nachbarn mit gemeinsamem Nachbarn verbunden. Danach
     kommen Gruppen zur Bühne hinzu, die genug Kontakte zu ihr haben: mindestens
     ``min_contact`` pro Person. Einzelne Musiker am Rand schaffen das, ein ganzer
-    Publikumsblock nicht.
+    Publikumsblock nicht. Zuletzt wird zugeordnet, wer allein oder zu zweit etwas
+    abseits steht: zur Bühne, wenn sie näher ist als das Publikum.
 
     Als Bühne gilt die Gruppe mit dem größten Gewicht nahe der Bildmitte.
     """
@@ -185,7 +190,8 @@ def find_stage_group(
     median = np.median(size)
     size = np.clip(size, 0.6 * median, 1.6 * median)
     distance = np.hypot(x[:, None] - x[None], y[:, None] - y[None])
-    linked = distance < max_distance * (size[:, None] + size[None]) / 2
+    distance /= (size[:, None] + size[None]) / 2
+    linked = distance < max_distance
 
     # Die Diagonale ist gesetzt: Verbundene Paare zählen sich selbst zweimal mit
     common = linked.astype(int) @ linked.astype(int)
@@ -208,7 +214,18 @@ def find_stage_group(
             if contacts > 0 and contacts >= min_contact * group.sum():
                 stage |= group
                 changed = True
-    return stage
+
+    rest = _components(linked & ~stage[:, None] & ~stage)
+    small = np.array([(rest == label).sum() <= LONER_GROUP for label in rest])
+    audience = ~stage & ~small
+    result = stage.copy()
+    for label in np.unique(rest[~stage & small]):
+        group = rest == label
+        to_stage = distance[np.ix_(group, stage)].min()
+        to_audience = distance[np.ix_(group, audience)].min(initial=np.inf)
+        if to_stage < min(LONER_DISTANCE, to_audience):
+            result |= group
+    return result
 
 
 def detect_people(
