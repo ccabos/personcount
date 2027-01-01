@@ -97,7 +97,7 @@ class TestPersonCounterWithMock:
         """Test that person count matches mock data."""
         from person_counter import PersonCounter
 
-        counter = PersonCounter()
+        counter = PersonCounter(strategy="full")
         result = counter.count_persons(temp_image)
 
         assert result["person_count"] == 3  # Mock returns 3 persons
@@ -106,7 +106,7 @@ class TestPersonCounterWithMock:
         """Test that confidences are returned correctly."""
         from person_counter import PersonCounter
 
-        counter = PersonCounter()
+        counter = PersonCounter(strategy="full")
         result = counter.count_persons(temp_image)
 
         assert len(result["confidences"]) == 3
@@ -116,7 +116,7 @@ class TestPersonCounterWithMock:
         """Test that bounding boxes are returned correctly."""
         from person_counter import PersonCounter
 
-        counter = PersonCounter()
+        counter = PersonCounter(strategy="full")
         result = counter.count_persons(temp_image)
 
         assert len(result["bounding_boxes"]) == 3
@@ -161,7 +161,7 @@ class TestPersonCounterWithMock:
         """Test that YOLO model is called with correct parameters."""
         from person_counter import PersonCounter
 
-        counter = PersonCounter(confidence=0.4)
+        counter = PersonCounter(confidence=0.4, strategy="full")
         counter.count_persons(temp_image)
 
         # Check model was called with image path, confidence, and person class
@@ -342,8 +342,110 @@ class TestConfidenceThreshold:
             from person_counter import PersonCounter
 
             for conf in [0.1, 0.25, 0.5, 0.9]:
-                counter = PersonCounter(confidence=conf)
+                counter = PersonCounter(confidence=conf, strategy="full")
                 counter.count_persons(temp_image)
 
                 call_kwargs = mock_model.call_args[1]
                 assert call_kwargs['conf'] == conf
+
+
+class FakeTensor:
+    def __init__(self, values):
+        self.values = np.array(values, dtype=float)
+
+    def cpu(self):
+        return self
+
+    def numpy(self):
+        return self.values
+
+
+def fake_orchestra_model(people):
+    """YOLO-Ersatz, der in jedem übergebenen Bild dieselben Personen meldet."""
+    def call(images, **kwargs):
+        boxes = MagicMock()
+        boxes.xyxy = FakeTensor(people)
+        boxes.conf = FakeTensor([0.8] * len(people))
+        return [MagicMock(boxes=boxes) for _ in images]
+    return MagicMock(side_effect=call)
+
+
+class TestOrchestraStrategy:
+    """Tests für das Standardverfahren (Bühne und Publikum getrennt)."""
+
+    # Drei Musiker nahe der Mitte, drei Zuschauer weit oben links (Bild 640x480).
+    # Die Personen sind so groß, dass eine Kachel das ganze Bild abdeckt.
+    PEOPLE = [
+        [200, 220, 290, 420], [300, 220, 390, 420], [400, 220, 490, 420],
+        [5, 5, 30, 60], [35, 5, 60, 60], [65, 5, 90, 60],
+    ]
+
+    @pytest.fixture
+    def counter_class(self):
+        with patch('person_counter.YOLO') as yolo:
+            yolo.return_value = fake_orchestra_model(self.PEOPLE)
+            from person_counter import PersonCounter
+            yield PersonCounter
+
+    def test_counts_only_the_stage_by_default(self, counter_class, temp_image):
+        result = counter_class().count_persons(temp_image)
+        assert result["strategy"] == "orchestra"
+        assert result["person_count"] == 3
+        assert result["stage_count"] == 3
+        assert result["audience_count"] == 3
+        assert len(result["bounding_boxes"]) == len(result["confidences"]) == 3
+        assert len(result["audience_boxes"]) == 3
+
+    def test_can_count_everyone(self, counter_class, temp_image):
+        result = counter_class(stage_only=False).count_persons(temp_image)
+        assert result["person_count"] == 6
+        assert result["stage_count"] == 3
+        assert result["audience_boxes"] == []
+
+    def test_visualize_reuses_result(self, counter_class, temp_image):
+        counter = counter_class()
+        result = counter.count_persons(temp_image)
+        calls = counter.model.call_count
+        counter.visualize_result(temp_image, result=result)
+        assert counter.model.call_count == calls
+
+    def test_unknown_strategy(self, counter_class):
+        with pytest.raises(ValueError):
+            counter_class(strategy="raten")
+
+    def test_use_sahi_still_selects_sahi(self, counter_class):
+        with patch.object(counter_class, "_load_sahi_model"):
+            assert counter_class(use_sahi=True).strategy == "sahi"
+
+
+class TestApi:
+    """Tests für den REST-Server mit ersetztem YOLO-Modell."""
+
+    @pytest.fixture
+    def client(self):
+        pytest.importorskip("flask_cors")
+        import api_server
+        api_server._model_cache.clear()
+        with patch('person_counter.YOLO') as yolo:
+            yolo.return_value = fake_orchestra_model(TestOrchestraStrategy.PEOPLE)
+            yield api_server.app.test_client()
+        api_server._model_cache.clear()
+
+    def post(self, client, image, query=""):
+        with open(image, "rb") as f:
+            return client.post(f"/api/detect{query}", data={"image": (f, "a.jpg")})
+
+    def test_detect_returns_stage_and_audience(self, client, temp_image):
+        data = self.post(client, temp_image).get_json()
+        assert data["person_count"] == data["stage_count"] == 3
+        assert data["audience_count"] == 3
+        assert data["annotated_image"].startswith("data:image/jpeg;base64,")
+
+    def test_detect_everyone(self, client, temp_image):
+        data = self.post(client, temp_image, "?stage_only=false&annotate=false").get_json()
+        assert data["person_count"] == 6
+        assert "annotated_image" not in data
+
+    def test_invalid_options(self, client, temp_image):
+        assert self.post(client, temp_image, "?model=quatsch.pt").status_code == 400
+        assert self.post(client, temp_image, "?strategy=quatsch").status_code == 400

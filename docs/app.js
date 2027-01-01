@@ -1,603 +1,308 @@
 /**
  * Orchester & Zuschauer Personenzähler
- * Personenerkennung mit YOLO (Backend) oder COCO-SSD (Browser)
+ * Personenerkennung mit YOLO im Browser oder über das Python-Backend
  */
+
+// Größte Kantenlänge des Ergebnisbilds (iOS begrenzt die Canvas-Fläche)
+const MAX_CANVAS = 4000;
+
+const MODELS = {
+    browser: [
+        { file: 'yolo26s.onnx', name: 'YOLO26 Small (Genau, 19 MB)', confidence: 10 },
+        { file: 'yolo26n.onnx', name: 'YOLO26 Nano (Schnell, 5 MB)', confidence: 18 }
+    ],
+    backend: [
+        { file: 'yolo26m.pt', name: 'YOLO26 Medium (Empfohlen)', confidence: 15 },
+        { file: 'yolo26s.pt', name: 'YOLO26 Small (Schneller)', confidence: 10 },
+        { file: 'yolo26n.pt', name: 'YOLO26 Nano (Am schnellsten)', confidence: 15 },
+        { file: 'yolo26l.pt', name: 'YOLO26 Large', confidence: 15 },
+        { file: 'yolo26x.pt', name: 'YOLO26 XLarge', confidence: 15 }
+    ]
+};
 
 class PersonCounter {
     constructor() {
-        this.model = null;
-        this.isModelLoaded = false;
-        this.currentMode = 'browser'; // 'browser' or 'backend'
-        this.currentModelName = 'mobilenet_v2';
-        this.minConfidence = 0.5;
-        this.backendUrl = 'http://localhost:5000';
+        for (const id of [
+            'uploadArea', 'fileInput', 'resultSection', 'loadingSection', 'loadingText',
+            'outputCanvas', 'personCount', 'countLabel', 'audienceCount', 'processingTime',
+            'avgConfidence', 'detectionList', 'modeSelect', 'modelSelect', 'scopeSelect',
+            'modelStatus', 'confidenceSlider', 'confidenceValue', 'backendUrl',
+            'backendUrlContainer'
+        ]) {
+            this[id] = document.getElementById(id);
+        }
 
-        // Model display names
-        this.modelNames = {
-            // Browser models (COCO-SSD)
-            'lite_mobilenet_v2': 'Lite MobileNet v2',
-            'mobilenet_v1': 'MobileNet v1',
-            'mobilenet_v2': 'MobileNet v2',
-            // Backend models (YOLO)
-            'yolov8n.pt': 'YOLOv8 Nano',
-            'yolov8s.pt': 'YOLOv8 Small',
-            'yolov8m.pt': 'YOLOv8 Medium',
-            'yolov8l.pt': 'YOLOv8 Large',
-            'yolov8x.pt': 'YOLOv8 XLarge'
-        };
+        this.detector = null;
+        this.file = null;
+        // Zuletzt im Browser erkannt: {image, detections, elapsed}
+        this.detected = null;
+        // Zählt Aufträge, damit überholte Ergebnisse nicht mehr angezeigt werden
+        this.job = 0;
 
-        // DOM Elements
-        this.uploadArea = document.getElementById('uploadArea');
-        this.fileInput = document.getElementById('fileInput');
-        this.resultSection = document.getElementById('resultSection');
-        this.loadingSection = document.getElementById('loadingSection');
-        this.loadingText = document.getElementById('loadingText');
-        this.outputCanvas = document.getElementById('outputCanvas');
-        this.inputImage = document.getElementById('inputImage');
-        this.personCount = document.getElementById('personCount');
-        this.processingTime = document.getElementById('processingTime');
-        this.avgConfidence = document.getElementById('avgConfidence');
-        this.detectionList = document.getElementById('detectionList');
-        this.modeSelect = document.getElementById('modeSelect');
-        this.modelSelect = document.getElementById('modelSelect');
-        this.modelStatus = document.getElementById('modelStatus');
-        this.confidenceSlider = document.getElementById('confidenceSlider');
-        this.confidenceValue = document.getElementById('confidenceValue');
-        this.backendUrlInput = document.getElementById('backendUrl');
-        this.backendUrlContainer = document.getElementById('backendUrlContainer');
-
-        // Store last processed image for re-processing
-        this.lastImageSrc = null;
-        this.lastFile = null;
-
-        this.init();
+        this.setupEventListeners();
+        this.changeMode();
     }
 
-    async init() {
-        this.setupEventListeners();
-        this.updateModelOptions();
-        await this.loadBrowserModel(this.currentModelName);
+    get mode() {
+        return this.modeSelect.value;
+    }
+
+    get model() {
+        return MODELS[this.mode].find(m => m.file === this.modelSelect.value);
+    }
+
+    get confidence() {
+        return this.confidenceSlider.value / 100;
+    }
+
+    get stageOnly() {
+        return this.scopeSelect.value === 'stage';
     }
 
     setupEventListeners() {
-        // File input
         this.uploadArea.addEventListener('click', () => this.fileInput.click());
-        this.fileInput.addEventListener('change', (e) => this.handleFileSelect(e));
+        this.fileInput.addEventListener('change', () => {
+            if (this.fileInput.files[0]) this.processFile(this.fileInput.files[0]);
+            // Sonst löst dieselbe Datei beim nächsten Mal kein Ereignis aus
+            this.fileInput.value = '';
+        });
 
-        // Drag and drop
         this.uploadArea.addEventListener('dragover', (e) => {
             e.preventDefault();
             this.uploadArea.classList.add('dragover');
         });
-
         this.uploadArea.addEventListener('dragleave', () => {
             this.uploadArea.classList.remove('dragover');
         });
-
         this.uploadArea.addEventListener('drop', (e) => {
             e.preventDefault();
             this.uploadArea.classList.remove('dragover');
-            const files = e.dataTransfer.files;
-            if (files.length > 0) {
-                this.processFile(files[0]);
-            }
+            if (e.dataTransfer.files[0]) this.processFile(e.dataTransfer.files[0]);
         });
 
-        // Demo buttons
-        document.querySelectorAll('.demo-btn').forEach(btn => {
-            btn.addEventListener('click', () => this.loadDemoImage(btn.dataset.demo));
+        this.modeSelect.addEventListener('change', () => this.changeMode());
+        this.modelSelect.addEventListener('change', () => this.changeModel());
+        this.scopeSelect.addEventListener('change', () => this.updateCount());
+        this.confidenceSlider.addEventListener('input', () => {
+            this.confidenceValue.textContent = `${this.confidenceSlider.value}%`;
+            // Im Browser genügt neues Filtern, das Backend fragt erst beim Loslassen
+            if (this.mode === 'browser') this.updateCount();
         });
-
-        // Mode selection
-        this.modeSelect.addEventListener('change', async (e) => {
-            this.currentMode = e.target.value;
-            this.updateModelOptions();
-            this.updateStatus();
-
-            // Show/hide backend URL input
-            this.backendUrlContainer.style.display = this.currentMode === 'backend' ? 'block' : 'none';
-
-            if (this.currentMode === 'browser') {
-                await this.loadBrowserModel(this.currentModelName);
-            } else {
-                this.isModelLoaded = true; // Backend handles model loading
-            }
-
-            // Re-process if image available
-            if (this.lastImageSrc || this.lastFile) {
-                this.reprocessLastImage();
-            }
+        this.confidenceSlider.addEventListener('change', () => {
+            if (this.mode === 'backend') this.updateCount();
         });
-
-        // Model selection
-        this.modelSelect.addEventListener('change', async (e) => {
-            const newModel = e.target.value;
-            this.currentModelName = newModel;
-
-            if (this.currentMode === 'browser') {
-                await this.loadBrowserModel(newModel);
-            }
-
-            this.updateStatus();
-
-            // Re-process if image available
-            if (this.lastImageSrc || this.lastFile) {
-                this.reprocessLastImage();
-            }
-        });
-
-        // Confidence slider
-        this.confidenceSlider.addEventListener('input', (e) => {
-            this.minConfidence = parseInt(e.target.value) / 100;
-            this.confidenceValue.textContent = `${e.target.value}%`;
-
-            // Re-process if image available
-            if ((this.lastImageSrc || this.lastFile) && this.isModelLoaded) {
-                this.reprocessLastImage();
-            }
-        });
-
-        // Backend URL
-        this.backendUrlInput.addEventListener('change', (e) => {
-            this.backendUrl = e.target.value.replace(/\/$/, ''); // Remove trailing slash
-        });
+        this.backendUrl.addEventListener('change', () => this.updateCount());
     }
 
-    updateModelOptions() {
-        const options = this.modelSelect.options;
-        for (let i = 0; i < options.length; i++) {
-            const option = options[i];
-            const mode = option.dataset.mode;
-            option.style.display = mode === this.currentMode ? '' : 'none';
+    changeMode() {
+        this.backendUrlContainer.style.display = this.mode === 'backend' ? '' : 'none';
+        this.modelSelect.replaceChildren(
+            ...MODELS[this.mode].map(({ file, name }) => new Option(name, file)));
+        return this.changeModel();
+    }
 
-            // Select first visible option if current is hidden
-            if (option.selected && mode !== this.currentMode) {
-                // Find first option for current mode
-                for (let j = 0; j < options.length; j++) {
-                    if (options[j].dataset.mode === this.currentMode) {
-                        options[j].selected = true;
-                        this.currentModelName = options[j].value;
-                        break;
-                    }
+    async changeModel() {
+        const job = ++this.job;
+        this.detected = null;
+        this.confidenceSlider.value = this.model.confidence;
+        this.confidenceValue.textContent = `${this.model.confidence}%`;
+        this.detector?.close();
+        this.detector = null;
+
+        if (this.mode === 'browser') {
+            this.setStatus(`Lade ${this.model.name}...`, 'loading');
+            this.showLoading(`${this.model.name} wird geladen...`);
+            try {
+                const detector = await Detector.load(`models/${this.model.file}`);
+                if (job !== this.job) {
+                    detector.close();
+                    return;
                 }
+                this.detector = detector;
+            } catch (error) {
+                if (job !== this.job) return;
+                console.error('Fehler beim Laden des Modells:', error);
+                this.setStatus('Fehler beim Laden des Modells. Bitte Seite neu laden.', 'error');
+                this.hideLoading();
+                return;
             }
-        }
-    }
-
-    updateStatus() {
-        const modeName = this.currentMode === 'browser' ? 'Browser' : 'Backend (YOLO)';
-        const modelName = this.modelNames[this.currentModelName] || this.currentModelName;
-        this.modelStatus.textContent = `Modus: ${modeName} | Modell: ${modelName}`;
-        this.modelStatus.className = 'model-status';
-    }
-
-    async loadBrowserModel(modelName) {
-        this.isModelLoaded = false;
-        this.modelStatus.textContent = `Lade ${this.modelNames[modelName]}...`;
-        this.modelStatus.className = 'model-status loading';
-        this.showLoading(`${this.modelNames[modelName]} wird geladen...`);
-
-        try {
-            if (this.model) {
-                this.model = null;
-            }
-
-            this.model = await cocoSsd.load({ base: modelName });
-            this.currentModelName = modelName;
-            this.isModelLoaded = true;
-            this.updateStatus();
+            this.setStatus(this.detector.backend === 'webgpu'
+                ? 'Bereit, rechnet auf der Grafikkarte'
+                : 'Bereit, rechnet auf dem Prozessor (ohne WebGPU deutlich langsamer)');
             this.hideLoading();
-            console.log(`COCO-SSD ${modelName} erfolgreich geladen`);
-        } catch (error) {
-            console.error('Fehler beim Laden des Modells:', error);
-            this.modelStatus.textContent = 'Fehler beim Laden des Modells';
-            this.modelStatus.className = 'model-status error';
-            this.loadingText.textContent = 'Fehler beim Laden des Modells. Bitte Seite neu laden.';
+        } else {
+            this.setStatus('Bilder werden an das Python-Backend geschickt');
+            this.hideLoading();
         }
+
+        if (this.file) await this.processFile(this.file);
     }
 
-    handleFileSelect(event) {
-        const file = event.target.files[0];
-        if (file) {
-            this.processFile(file);
-        }
-    }
-
-    processFile(file) {
+    async processFile(file) {
         if (!file.type.startsWith('image/')) {
             alert('Bitte wählen Sie eine Bilddatei aus.');
             return;
         }
-
-        this.lastFile = file;
-
-        if (this.currentMode === 'backend') {
-            this.processWithBackend(file);
-        } else {
-            const reader = new FileReader();
-            reader.onload = (e) => {
-                this.lastImageSrc = e.target.result;
-                this.processWithBrowser(e.target.result);
-            };
-            reader.readAsDataURL(file);
-        }
+        this.file = file;
+        if (this.mode === 'backend') return this.processWithBackend(file);
+        // Solange das Modell lädt, merkt changeModel() sich das Bild
+        if (this.detector) return this.processWithBrowser(file);
     }
 
-    reprocessLastImage() {
-        if (this.currentMode === 'backend' && this.lastFile) {
-            this.processWithBackend(this.lastFile);
-        } else if (this.lastImageSrc) {
-            this.processWithBrowser(this.lastImageSrc);
-        }
+    /** Übernimmt geänderte Einstellungen für das aktuelle Bild. */
+    updateCount() {
+        if (!this.file) return;
+        if (this.mode === 'backend') return this.processWithBackend(this.file);
+        if (this.detected) this.showBrowserResult();
     }
 
-    async loadDemoImage(type) {
-        const canvas = document.createElement('canvas');
-        const ctx = canvas.getContext('2d');
+    // ===== Erkennung im Browser =====
 
-        switch (type) {
-            case 'orchestra':
-                canvas.width = 800;
-                canvas.height = 600;
-                this.drawOrchestraDemo(ctx, canvas.width, canvas.height);
-                break;
-            case 'audience':
-                canvas.width = 900;
-                canvas.height = 700;
-                this.drawAudienceDemo(ctx, canvas.width, canvas.height);
-                break;
-            case 'group':
-                canvas.width = 400;
-                canvas.height = 300;
-                this.drawGroupDemo(ctx, canvas.width, canvas.height);
-                break;
-        }
-
-        const dataUrl = canvas.toDataURL('image/jpeg');
-        this.lastImageSrc = dataUrl;
-
-        if (this.currentMode === 'backend') {
-            // Convert canvas to blob for backend
-            canvas.toBlob((blob) => {
-                this.lastFile = new File([blob], 'demo.jpg', { type: 'image/jpeg' });
-                this.processWithBackend(this.lastFile);
-            }, 'image/jpeg');
-        } else {
-            this.processWithBrowser(dataUrl);
-        }
-    }
-
-    // ===== Browser Processing (COCO-SSD) =====
-
-    async processWithBrowser(imageSrc) {
-        if (!this.isModelLoaded) {
-            alert('Modell wird noch geladen. Bitte warten...');
-            return;
-        }
-
+    async processWithBrowser(file) {
+        const job = ++this.job;
+        this.detected = null;
+        this.detector.cancel();
         this.showLoading('Personen werden erkannt...');
-
-        const img = new Image();
-        img.crossOrigin = 'anonymous';
-
-        img.onload = async () => {
-            const startTime = performance.now();
-
-            this.outputCanvas.width = img.width;
-            this.outputCanvas.height = img.height;
-            const ctx = this.outputCanvas.getContext('2d');
-            ctx.drawImage(img, 0, 0);
-
-            const predictions = await this.model.detect(img);
-            const persons = predictions.filter(
-                p => p.class === 'person' && p.score >= this.minConfidence
-            );
-
-            const endTime = performance.now();
-            const processingTimeMs = endTime - startTime;
-
-            this.drawDetections(ctx, persons, img.width, img.height);
-            this.updateResults(persons, processingTimeMs);
-
+        try {
+            const image = await createImageBitmap(file);
+            const start = performance.now();
+            const detections = await Orchestra.detectPeople(
+                image.width, image.height,
+                (area, size) => this.detector.predict(image, area, size),
+                this.confidenceSlider.min / 100,
+                (done, total) => {
+                    if (job !== this.job) return;
+                    this.loadingText.textContent = total
+                        ? `Bildausschnitt ${done} von ${total} untersucht...`
+                        : 'Größe der Personen wird geschätzt...';
+                });
+            if (job !== this.job) return;
+            this.detected = { image, detections, elapsed: performance.now() - start };
+            this.showBrowserResult();
+            this.showResult();
+        } catch (error) {
+            if (job !== this.job) return;
             this.hideLoading();
-            this.resultSection.style.display = 'block';
-            this.resultSection.scrollIntoView({ behavior: 'smooth' });
-        };
-
-        img.onerror = () => {
-            this.hideLoading();
-            alert('Fehler beim Laden des Bildes.');
-        };
-
-        img.src = imageSrc;
+            console.error('Fehler bei der Erkennung:', error);
+            alert(`Fehler bei der Erkennung: ${error.message}`);
+        }
     }
 
-    // ===== Backend Processing (YOLO) =====
+    showBrowserResult() {
+        const { image, detections, elapsed } = this.detected;
+        const { stage, audience } = Orchestra.splitStage(
+            detections, image.width, image.height, this.confidence);
+        const counted = this.stageOnly ? stage : [...stage, ...audience];
+
+        this.drawDetections(image, counted, this.stageOnly ? audience : []);
+        this.updateResults(counted.map(d => d.score), audience.length, elapsed);
+    }
+
+    // ===== Erkennung im Backend =====
 
     async processWithBackend(file) {
+        const job = ++this.job;
         this.showLoading('Sende an YOLO-Backend...');
 
         const formData = new FormData();
         formData.append('image', file);
-
-        const url = `${this.backendUrl}/api/detect?model=${this.currentModelName}&confidence=${this.minConfidence}&annotate=true`;
+        const backendUrl = this.backendUrl.value.replace(/\/$/, '');
+        const query = new URLSearchParams({
+            model: this.model.file,
+            confidence: this.confidence,
+            stage_only: this.stageOnly,
+            annotate: true
+        });
 
         try {
-            const startTime = performance.now();
-
-            const response = await fetch(url, {
+            const start = performance.now();
+            const response = await fetch(`${backendUrl}/api/detect?${query}`, {
                 method: 'POST',
                 body: formData
             });
-
-            const endTime = performance.now();
-
-            if (!response.ok) {
-                const error = await response.json();
-                throw new Error(error.error || 'Backend-Fehler');
-            }
-
             const result = await response.json();
+            if (!response.ok) throw new Error(result.error || 'Backend-Fehler');
+            const elapsed = performance.now() - start;
 
-            if (result.annotated_image) {
-                // Display the annotated image from backend
-                const img = new Image();
-                img.onload = () => {
-                    this.outputCanvas.width = img.width;
-                    this.outputCanvas.height = img.height;
-                    const ctx = this.outputCanvas.getContext('2d');
-                    ctx.drawImage(img, 0, 0);
-
-                    // Convert backend detections format
-                    const detections = result.detections.map(d => ({
-                        score: d.confidence,
-                        bbox: d.bbox
-                    }));
-
-                    this.updateResults(detections, endTime - startTime);
-
-                    this.hideLoading();
-                    this.resultSection.style.display = 'block';
-                    this.resultSection.scrollIntoView({ behavior: 'smooth' });
-                };
-                img.src = result.annotated_image;
-            }
-
+            const annotated = await (await fetch(result.annotated_image)).blob();
+            const image = await createImageBitmap(annotated);
+            if (job !== this.job) return;
+            this.drawDetections(image, [], []);
+            this.updateResults(
+                result.detections.map(d => d.confidence), result.audience_count, elapsed);
+            this.showResult();
         } catch (error) {
+            if (job !== this.job) return;
             this.hideLoading();
             console.error('Backend-Fehler:', error);
-
-            if (error.message.includes('Failed to fetch')) {
-                alert(`Backend nicht erreichbar unter ${this.backendUrl}\n\nStarten Sie den Server mit:\npython api_server.py`);
+            if (error instanceof TypeError) {
+                alert(`Backend nicht erreichbar unter ${backendUrl}\n\nStarten Sie den Server mit:\npython api_server.py`);
             } else {
                 alert(`Fehler: ${error.message}`);
             }
         }
     }
 
-    // ===== Drawing Functions =====
+    // ===== Anzeige =====
 
-    drawOrchestraDemo(ctx, width, height) {
-        ctx.fillStyle = '#282830';
-        ctx.fillRect(0, 0, width, height);
-        ctx.fillStyle = '#4a3728';
-        ctx.fillRect(0, height / 2, width, height / 2);
+    /** Gezählte Personen nummeriert in Grün, das Publikum dünn in Grau. */
+    drawDetections(image, counted, others) {
+        const zoom = Math.min(1, MAX_CANVAS / Math.max(image.width, image.height));
+        this.outputCanvas.width = Math.round(image.width * zoom);
+        this.outputCanvas.height = Math.round(image.height * zoom);
+        const ctx = this.outputCanvas.getContext('2d');
+        ctx.drawImage(image, 0, 0, this.outputCanvas.width, this.outputCanvas.height);
 
-        const rows = 3;
-        const personsPerRow = 8;
+        const scale = Math.max(this.outputCanvas.width, this.outputCanvas.height) / 2000;
+        const fontSize = Math.max(10, Math.round(14 * scale));
+        const corners = box => box.map(v => v * zoom);
 
-        for (let row = 0; row < rows; row++) {
-            const yBase = 200 + row * 120;
-            const xSpacing = width / (personsPerRow + 1);
-
-            for (let i = 0; i < personsPerRow; i++) {
-                const x = xSpacing * (i + 1) + (Math.random() - 0.5) * 20;
-                this.drawPerson(ctx, x, yBase, 15 + row * 2);
-            }
+        ctx.strokeStyle = 'rgb(150, 150, 150)';
+        ctx.lineWidth = Math.max(1, scale);
+        for (const { box } of others) {
+            const [x1, y1, x2, y2] = corners(box);
+            ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
         }
-    }
 
-    drawAudienceDemo(ctx, width, height) {
-        ctx.fillStyle = '#1e1923';
-        ctx.fillRect(0, 0, width, height);
-
-        const rows = 5;
-        const seatsPerRow = 12;
-
-        for (let row = 0; row < rows; row++) {
-            const yBase = 100 + row * 110;
-            const xSpacing = width / (seatsPerRow + 1);
-
-            for (let i = 0; i < seatsPerRow; i++) {
-                if (Math.random() > 0.1) {
-                    const x = xSpacing * (i + 1);
-                    this.drawPerson(ctx, x, yBase, 12, true);
-                }
-            }
-
-            ctx.fillStyle = '#3c2820';
-            ctx.fillRect(20, yBase + 60, width - 40, 15);
-        }
-    }
-
-    drawGroupDemo(ctx, width, height) {
-        ctx.fillStyle = '#6496c8';
-        ctx.fillRect(0, 0, width, height * 2 / 3);
-        ctx.fillStyle = '#507850';
-        ctx.fillRect(0, height * 2 / 3, width, height / 3);
-
-        const numPersons = 5;
-        const xSpacing = width / (numPersons + 1);
-
-        for (let i = 0; i < numPersons; i++) {
-            const x = xSpacing * (i + 1);
-            this.drawPerson(ctx, x, height * 2 / 3, 15, true);
-        }
-    }
-
-    drawPerson(ctx, x, yBase, headRadius, colorful = false) {
-        ctx.fillStyle = `rgb(${200 + Math.random() * 20}, ${160 + Math.random() * 20}, ${140 + Math.random() * 20})`;
-        ctx.beginPath();
-        ctx.arc(x, yBase - 30, headRadius, 0, Math.PI * 2);
-        ctx.fill();
-
-        if (colorful) {
-            ctx.fillStyle = `rgb(${50 + Math.random() * 150}, ${50 + Math.random() * 150}, ${50 + Math.random() * 150})`;
-        } else {
-            ctx.fillStyle = '#141414';
-        }
-        ctx.fillRect(x - 20, yBase - 30 + headRadius, 40, 60);
-    }
-
-    drawDetections(ctx, detections, imgWidth, imgHeight) {
-        const scaleFactor = Math.max(imgWidth, imgHeight) / 800;
-        const fontSize = Math.max(14, Math.round(16 * scaleFactor));
-        const lineWidth = Math.max(2, Math.round(3 * scaleFactor));
-        const padding = Math.max(4, Math.round(5 * scaleFactor));
-
-        detections.forEach((detection, index) => {
-            const [x, y, width, height] = detection.bbox;
-            const confidence = detection.score;
-
-            let color, bgColor;
-            if (confidence >= 0.7) {
-                color = '#22c55e';
-                bgColor = 'rgba(34, 197, 94, 0.9)';
-            } else if (confidence >= 0.5) {
-                color = '#f59e0b';
-                bgColor = 'rgba(245, 158, 11, 0.9)';
-            } else {
-                color = '#ef4444';
-                bgColor = 'rgba(239, 68, 68, 0.9)';
-            }
-
-            ctx.strokeStyle = color;
-            ctx.lineWidth = lineWidth;
-            ctx.strokeRect(x, y, width, height);
-
-            const cornerLength = Math.min(width, height) * 0.2;
-            ctx.lineWidth = lineWidth + 2;
-
-            ctx.beginPath();
-            ctx.moveTo(x, y + cornerLength);
-            ctx.lineTo(x, y);
-            ctx.lineTo(x + cornerLength, y);
-            ctx.stroke();
-
-            ctx.beginPath();
-            ctx.moveTo(x + width - cornerLength, y);
-            ctx.lineTo(x + width, y);
-            ctx.lineTo(x + width, y + cornerLength);
-            ctx.stroke();
-
-            ctx.beginPath();
-            ctx.moveTo(x, y + height - cornerLength);
-            ctx.lineTo(x, y + height);
-            ctx.lineTo(x + cornerLength, y + height);
-            ctx.stroke();
-
-            ctx.beginPath();
-            ctx.moveTo(x + width - cornerLength, y + height);
-            ctx.lineTo(x + width, y + height);
-            ctx.lineTo(x + width, y + height - cornerLength);
-            ctx.stroke();
-
-            const label = `#${index + 1}`;
-            const confLabel = `${(confidence * 100).toFixed(0)}%`;
-
-            ctx.font = `bold ${fontSize}px Arial, sans-serif`;
-            const numberWidth = ctx.measureText(label).width;
-            const confWidth = ctx.measureText(confLabel).width;
-            const labelHeight = fontSize + padding * 2;
-
-            this.drawRoundedRect(ctx, x, y - labelHeight - 2, numberWidth + padding * 2, labelHeight, 4, bgColor);
-            ctx.fillStyle = '#ffffff';
-            ctx.fillText(label, x + padding, y - padding - 4);
-
-            this.drawRoundedRect(ctx, x + width - confWidth - padding * 2, y - labelHeight - 2, confWidth + padding * 2, labelHeight, 4, bgColor);
-            ctx.fillStyle = '#ffffff';
-            ctx.fillText(confLabel, x + width - confWidth - padding, y - padding - 4);
-        });
-
-        this.drawTotalCountOverlay(ctx, detections.length, imgWidth, imgHeight, scaleFactor);
-    }
-
-    drawRoundedRect(ctx, x, y, width, height, radius, fillColor) {
-        ctx.fillStyle = fillColor;
-        ctx.beginPath();
-        ctx.moveTo(x + radius, y);
-        ctx.lineTo(x + width - radius, y);
-        ctx.quadraticCurveTo(x + width, y, x + width, y + radius);
-        ctx.lineTo(x + width, y + height - radius);
-        ctx.quadraticCurveTo(x + width, y + height, x + width - radius, y + height);
-        ctx.lineTo(x + radius, y + height);
-        ctx.quadraticCurveTo(x, y + height, x, y + height - radius);
-        ctx.lineTo(x, y + radius);
-        ctx.quadraticCurveTo(x, y, x + radius, y);
-        ctx.closePath();
-        ctx.fill();
-    }
-
-    drawTotalCountOverlay(ctx, count, imgWidth, imgHeight, scaleFactor) {
-        const fontSize = Math.max(24, Math.round(32 * scaleFactor));
-        const padding = Math.max(10, Math.round(15 * scaleFactor));
-
-        const text = `${count} Person${count !== 1 ? 'en' : ''} erkannt`;
         ctx.font = `bold ${fontSize}px Arial, sans-serif`;
-        const textWidth = ctx.measureText(text).width;
-
-        const boxWidth = textWidth + padding * 2;
-        const boxHeight = fontSize + padding * 2;
-        const boxX = (imgWidth - boxWidth) / 2;
-        const boxY = padding;
-
-        this.drawRoundedRect(ctx, boxX, boxY, boxWidth, boxHeight, 8, 'rgba(0, 0, 0, 0.75)');
-
-        ctx.strokeStyle = count > 0 ? '#22c55e' : '#94a3b8';
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.moveTo(boxX + 8, boxY);
-        ctx.lineTo(boxX + boxWidth - 8, boxY);
-        ctx.quadraticCurveTo(boxX + boxWidth, boxY, boxX + boxWidth, boxY + 8);
-        ctx.lineTo(boxX + boxWidth, boxY + boxHeight - 8);
-        ctx.quadraticCurveTo(boxX + boxWidth, boxY + boxHeight, boxX + boxWidth - 8, boxY + boxHeight);
-        ctx.lineTo(boxX + 8, boxY + boxHeight);
-        ctx.quadraticCurveTo(boxX, boxY + boxHeight, boxX, boxY + boxHeight - 8);
-        ctx.lineTo(boxX, boxY + 8);
-        ctx.quadraticCurveTo(boxX, boxY, boxX + 8, boxY);
-        ctx.closePath();
-        ctx.stroke();
-
-        ctx.fillStyle = count > 0 ? '#22c55e' : '#94a3b8';
-        ctx.fillText(text, boxX + padding, boxY + padding + fontSize * 0.75);
+        ctx.textBaseline = 'middle';
+        ctx.lineWidth = Math.max(1, 2 * scale);
+        counted.forEach(({ box }, index) => {
+            const [x1, y1, x2, y2] = corners(box);
+            ctx.strokeStyle = 'rgb(0, 255, 0)';
+            ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+            // Nummer an die Unterkante, damit die Köpfe zum Nachzählen frei bleiben
+            const label = String(index + 1);
+            ctx.fillStyle = 'rgb(0, 255, 0)';
+            ctx.fillRect(x1, y2 - fontSize - 2, ctx.measureText(label).width + 4, fontSize + 2);
+            ctx.fillStyle = 'black';
+            ctx.fillText(label, x1 + 2, y2 - fontSize / 2 - 1);
+        });
     }
 
-    updateResults(detections, processingTimeMs) {
-        const countNumber = this.personCount.querySelector('.count-number');
-        countNumber.textContent = detections.length;
+    updateResults(scores, audience, elapsed) {
+        this.personCount.textContent = scores.length;
+        this.countLabel.textContent = this.stageOnly ? 'Personen auf der Bühne' : 'Personen insgesamt';
+        this.audienceCount.textContent = audience;
+        this.processingTime.textContent = `${(elapsed / 1000).toFixed(1)} s`;
+        this.avgConfidence.textContent = scores.length
+            ? `${(scores.reduce((sum, s) => sum + s, 0) / scores.length * 100).toFixed(1)}%`
+            : '-';
 
-        this.processingTime.textContent = `${processingTimeMs.toFixed(0)} ms`;
-
-        if (detections.length > 0) {
-            const avgConf = detections.reduce((sum, d) => sum + d.score, 0) / detections.length;
-            this.avgConfidence.textContent = `${(avgConf * 100).toFixed(1)}%`;
-        } else {
-            this.avgConfidence.textContent = '-';
-        }
-
-        this.detectionList.innerHTML = detections.map((d, i) => {
-            const conf = d.score * 100;
-            let confClass = 'low';
-            if (conf >= 70) confClass = 'high';
-            else if (conf >= 50) confClass = 'medium';
-
+        this.detectionList.innerHTML = scores.map((score, i) => {
+            const level = score >= 0.7 ? 'high' : score >= 0.4 ? 'medium' : 'low';
             return `
                 <div class="detection-item">
                     <span class="detection-id">Person #${i + 1}</span>
-                    <span class="detection-confidence ${confClass}">${conf.toFixed(1)}%</span>
+                    <span class="detection-confidence ${level}">${(score * 100).toFixed(1)}%</span>
                 </div>
             `;
         }).join('');
+    }
+
+    setStatus(text, state = '') {
+        this.modelStatus.textContent = text;
+        this.modelStatus.className = `model-status ${state}`;
     }
 
     showLoading(text) {
@@ -609,9 +314,14 @@ class PersonCounter {
     hideLoading() {
         this.loadingSection.style.display = 'none';
     }
+
+    showResult() {
+        this.hideLoading();
+        this.resultSection.style.display = 'block';
+        this.resultSection.scrollIntoView({ behavior: 'smooth' });
+    }
 }
 
-// Initialize when DOM is ready
 document.addEventListener('DOMContentLoaded', () => {
     new PersonCounter();
 });

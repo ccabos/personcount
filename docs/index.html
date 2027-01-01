@@ -5,14 +5,12 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Orchester & Zuschauer Personenzähler</title>
     <link rel="stylesheet" href="style.css">
-    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.10.0"></script>
-    <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3"></script>
 </head>
 <body>
     <div class="container">
         <header>
             <h1>Orchester & Zuschauer Personenzähler</h1>
-            <p class="subtitle">KI-basierte Personenerkennung mit YOLO und TensorFlow.js</p>
+            <p class="subtitle">Zählt die Musiker auf der Bühne, auch wenn rundherum Publikum sitzt</p>
         </header>
 
         <main>
@@ -35,63 +33,53 @@
                 <h2>Modell-Einstellungen</h2>
                 <div class="settings-grid">
                     <div class="setting-item">
-                        <label for="modeSelect">Erkennungsmodus:</label>
+                        <label for="scopeSelect">Gezählt werden:</label>
+                        <select id="scopeSelect">
+                            <option value="stage" selected>Nur Personen auf der Bühne</option>
+                            <option value="all">Alle Personen (auch Publikum)</option>
+                        </select>
+                    </div>
+                    <div class="setting-item">
+                        <label for="modeSelect">Berechnung:</label>
                         <select id="modeSelect">
-                            <option value="browser" selected>Browser (COCO-SSD)</option>
-                            <option value="backend">Backend (YOLO)</option>
+                            <option value="browser" selected>Im Browser (Bild bleibt auf dem Gerät)</option>
+                            <option value="backend">Python-Backend</option>
                         </select>
                     </div>
                     <div class="setting-item">
                         <label for="modelSelect">KI-Modell:</label>
-                        <select id="modelSelect">
-                            <!-- Browser models (COCO-SSD) -->
-                            <option value="lite_mobilenet_v2" data-mode="browser">Lite MobileNet v2 (Schnell)</option>
-                            <option value="mobilenet_v1" data-mode="browser">MobileNet v1 (Ausgewogen)</option>
-                            <option value="mobilenet_v2" data-mode="browser" selected>MobileNet v2 (Genau)</option>
-                            <!-- Backend models (YOLO) -->
-                            <option value="yolov8n.pt" data-mode="backend">YOLOv8 Nano (Schnell)</option>
-                            <option value="yolov8s.pt" data-mode="backend">YOLOv8 Small (Ausgewogen)</option>
-                            <option value="yolov8m.pt" data-mode="backend">YOLOv8 Medium (Empfohlen)</option>
-                            <option value="yolov8l.pt" data-mode="backend">YOLOv8 Large (Genau)</option>
-                            <option value="yolov8x.pt" data-mode="backend">YOLOv8 XLarge (Maximal)</option>
-                        </select>
+                        <select id="modelSelect"></select>
                     </div>
                     <div class="setting-item">
-                        <label for="confidenceSlider">Min. Konfidenz: <span id="confidenceValue">50%</span></label>
-                        <input type="range" id="confidenceSlider" min="10" max="90" value="50">
+                        <label for="confidenceSlider">Min. Konfidenz: <span id="confidenceValue">10%</span></label>
+                        <input type="range" id="confidenceSlider" min="5" max="90" value="10">
                     </div>
                     <div class="setting-item" id="backendUrlContainer" style="display: none;">
                         <label for="backendUrl">Backend-URL:</label>
                         <input type="text" id="backendUrl" value="http://localhost:5000" placeholder="http://localhost:5000">
                     </div>
                 </div>
-                <p class="model-status" id="modelStatus">Modus: Browser | Modell: MobileNet v2</p>
-            </section>
-
-            <section class="demo-section">
-                <h2>Beispielbilder testen</h2>
-                <div class="demo-buttons">
-                    <button class="demo-btn" data-demo="orchestra">Orchester</button>
-                    <button class="demo-btn" data-demo="audience">Publikum</button>
-                    <button class="demo-btn" data-demo="group">Gruppe</button>
-                </div>
+                <p class="model-status" id="modelStatus"></p>
             </section>
 
             <section class="result-section" id="resultSection" style="display: none;">
                 <div class="result-header">
                     <h2>Ergebnis</h2>
-                    <div class="person-count" id="personCount">
-                        <span class="count-number">0</span>
-                        <span class="count-label">Personen erkannt</span>
+                    <div class="person-count">
+                        <span class="count-number" id="personCount">0</span>
+                        <span class="count-label" id="countLabel">Personen auf der Bühne</span>
                     </div>
                 </div>
 
                 <div class="image-container">
                     <canvas id="outputCanvas"></canvas>
-                    <img id="inputImage" style="display: none;">
                 </div>
 
                 <div class="stats" id="stats">
+                    <div class="stat-item">
+                        <span class="stat-label">Erkannt im Publikum:</span>
+                        <span class="stat-value" id="audienceCount">-</span>
+                    </div>
                     <div class="stat-item">
                         <span class="stat-label">Verarbeitungszeit:</span>
                         <span class="stat-value" id="processingTime">-</span>
@@ -115,7 +103,7 @@
             <div class="footer-content">
                 <h3>Auch als Python-Tool verfügbar</h3>
                 <p>Für Batch-Verarbeitung und erweiterte Funktionen:</p>
-                <pre><code>pip install ultralytics opencv-python pillow
+                <pre><code>pip install -r requirements.txt
 python person_counter.py orchester.jpg --save</code></pre>
                 <a href="https://github.com/ccabos/personcount" class="github-link">
                     <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
@@ -127,6 +115,8 @@ python person_counter.py orchester.jpg --save</code></pre>
         </footer>
     </div>
 
+    <script src="orchestra.js"></script>
+    <script src="detector.js"></script>
     <script src="app.js"></script>
 </body>
 </html>
