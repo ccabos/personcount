@@ -17,7 +17,13 @@ from flask_cors import CORS
 from PIL import Image
 from werkzeug.utils import secure_filename
 
-from person_counter import PersonCounter
+from orchestra import GROUP_DISTANCE
+from person_counter import (
+    DEFAULT_CONFIDENCE,
+    DEFAULT_MODEL,
+    STRATEGIES,
+    PersonCounter,
+)
 
 app = Flask(__name__)
 CORS(app)  # Enable CORS for all routes
@@ -30,23 +36,64 @@ ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'}
 _model_cache = {}
 
 
+VALID_MODELS = {
+    'yolo26n.pt': ('YOLO26 Nano', 'Schnellstes Modell'),
+    'yolo26s.pt': ('YOLO26 Small', 'Schnell mit guter Genauigkeit'),
+    'yolo26m.pt': ('YOLO26 Medium', 'Empfohlen für Orchester'),
+    'yolo26l.pt': ('YOLO26 Large', 'Groß, langsamer'),
+    'yolo26x.pt': ('YOLO26 XLarge', 'Größtes Modell, am langsamsten'),
+    'yolov8n.pt': ('YOLOv8 Nano', 'Ältere Generation'),
+    'yolov8s.pt': ('YOLOv8 Small', 'Ältere Generation'),
+    'yolov8m.pt': ('YOLOv8 Medium', 'Ältere Generation'),
+    'yolov8l.pt': ('YOLOv8 Large', 'Ältere Generation'),
+    'yolov8x.pt': ('YOLOv8 XLarge', 'Ältere Generation'),
+}
+
+
+def parse_options(source) -> dict:
+    """Read the counting options from query args or a JSON body."""
+    def flag(name: str, default: bool) -> bool:
+        return str(source.get(name, default)).lower() == 'true'
+
+    model_name = source.get('model', DEFAULT_MODEL)
+    if model_name not in VALID_MODELS:
+        raise ValueError(f'Invalid model. Choose from: {list(VALID_MODELS)}')
+    strategy = source.get('strategy') or ('sahi' if flag('sahi', False) else 'orchestra')
+    if strategy not in STRATEGIES:
+        raise ValueError(f'Invalid strategy. Choose from: {list(STRATEGIES)}')
+
+    return {
+        'model_name': model_name,
+        'confidence': float(source.get('confidence', DEFAULT_CONFIDENCE)),
+        'strategy': strategy,
+        'stage_only': flag('stage_only', True),
+        'stage_distance': float(source.get('stage_distance', GROUP_DISTANCE)),
+        'slice_size': int(source.get('slice_size', 640)),
+        'slice_overlap': float(source.get('slice_overlap', 0.2)),
+    }
+
+
 def get_model(
-    model_name: str = "yolov8n.pt",
-    confidence: float = 0.25,
-    use_sahi: bool = False,
+    model_name: str = DEFAULT_MODEL,
+    confidence: float = DEFAULT_CONFIDENCE,
+    strategy: str = 'orchestra',
+    stage_only: bool = True,
+    stage_distance: float = GROUP_DISTANCE,
     slice_size: int = 640,
     slice_overlap: float = 0.2,
 ) -> PersonCounter:
     """Get or create a cached PersonCounter instance."""
     cache_key = (
-        f"{model_name}_{confidence}_sahi={use_sahi}"
-        f"_slice={slice_size}_overlap={slice_overlap}"
+        f"{model_name}_{confidence}_{strategy}_stage={stage_only}"
+        f"_{stage_distance}_slice={slice_size}_overlap={slice_overlap}"
     )
     if cache_key not in _model_cache:
         _model_cache[cache_key] = PersonCounter(
             model_name=model_name,
             confidence=confidence,
-            use_sahi=use_sahi,
+            strategy=strategy,
+            stage_only=stage_only,
+            stage_distance=stage_distance,
             slice_height=slice_size,
             slice_width=slice_size,
             overlap_height_ratio=slice_overlap,
@@ -77,6 +124,34 @@ def base64_to_image(base64_string: str) -> np.ndarray:
     return cv2.imdecode(nparr, cv2.IMREAD_COLOR)
 
 
+def build_response(counter, result: dict, image_path: str, options: dict, annotate: bool) -> dict:
+    """Build the JSON response, reusing the detections for the annotated image."""
+    response = {
+        'success': True,
+        'person_count': result['person_count'],
+        'stage_count': result['stage_count'],
+        'audience_count': result['audience_count'],
+        'detections': [
+            {'id': i, 'confidence': conf, 'bbox': bbox}
+            for i, (conf, bbox) in enumerate(
+                zip(result['confidences'], result['bounding_boxes']), 1
+            )
+        ],
+        'model': options['model_name'],
+        'strategy': options['strategy'],
+        'sahi': {
+            'enabled': True,
+            'slice_size': options['slice_size'],
+            'slice_overlap': options['slice_overlap'],
+        } if options['strategy'] == 'sahi' else {'enabled': False},
+        'confidence_threshold': options['confidence'],
+    }
+    if annotate:
+        annotated = counter.visualize_result(image_path, result=result)
+        response['annotated_image'] = 'data:image/jpeg;base64,' + image_to_base64(annotated)
+    return response
+
+
 @app.route('/api/health', methods=['GET'])
 def health_check():
     """Health check endpoint."""
@@ -91,11 +166,8 @@ def list_models():
     """List available YOLO models."""
     return jsonify({
         'models': [
-            {'id': 'yolov8n.pt', 'name': 'YOLOv8 Nano', 'description': 'Schnellstes Modell, geringste Genauigkeit'},
-            {'id': 'yolov8s.pt', 'name': 'YOLOv8 Small', 'description': 'Schnell mit guter Genauigkeit'},
-            {'id': 'yolov8m.pt', 'name': 'YOLOv8 Medium', 'description': 'Ausgewogen (empfohlen)'},
-            {'id': 'yolov8l.pt', 'name': 'YOLOv8 Large', 'description': 'Hohe Genauigkeit, langsamer'},
-            {'id': 'yolov8x.pt', 'name': 'YOLOv8 XLarge', 'description': 'Höchste Genauigkeit, am langsamsten'}
+            {'id': key, 'name': name, 'description': description}
+            for key, (name, description) in VALID_MODELS.items()
         ]
     })
 
@@ -110,25 +182,22 @@ def detect_persons():
         - JSON with 'image' as base64 string
 
     Query params:
-        - model: YOLO model name (default: yolov8n.pt)
-        - confidence: minimum confidence threshold (default: 0.25)
+        - model: YOLO model name (default: yolo26m.pt)
+        - confidence: minimum confidence threshold (default: 0.15)
         - annotate: whether to return annotated image (default: true)
-        - sahi: enable SAHI sliced inference for large images (default: false)
+        - strategy: orchestra (default), full or sahi
+        - stage_only: count only people on stage (default: true)
+        - stage_distance: max. distance between neighbours in person heights
+        - sahi: shorthand for strategy=sahi (default: false)
         - slice_size: tile size for SAHI in pixels (default: 640)
         - slice_overlap: tile overlap ratio for SAHI (default: 0.2)
     """
     # Get parameters
-    model_name = request.args.get('model', 'yolov8n.pt')
-    confidence = float(request.args.get('confidence', 0.25))
     annotate = request.args.get('annotate', 'true').lower() == 'true'
-    use_sahi = request.args.get('sahi', 'false').lower() == 'true'
-    slice_size = int(request.args.get('slice_size', 640))
-    slice_overlap = float(request.args.get('slice_overlap', 0.2))
-
-    # Validate model name
-    valid_models = ['yolov8n.pt', 'yolov8s.pt', 'yolov8m.pt', 'yolov8l.pt', 'yolov8x.pt']
-    if model_name not in valid_models:
-        return jsonify({'error': f'Invalid model. Choose from: {valid_models}'}), 400
+    try:
+        options = parse_options(request.args)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
 
     # Get image from request
     temp_path = None
@@ -165,38 +234,10 @@ def detect_persons():
             return jsonify({'error': 'Invalid content type. Use multipart/form-data or application/json'}), 400
 
         # Get model and run detection
-        counter = get_model(
-            model_name, confidence, use_sahi, slice_size, slice_overlap
-        )
+        counter = get_model(**options)
         result = counter.count_persons(temp_path, save_output=False)
 
-        # Build response
-        response = {
-            'success': True,
-            'person_count': result['person_count'],
-            'detections': [
-                {
-                    'id': i + 1,
-                    'confidence': conf,
-                    'bbox': bbox
-                }
-                for i, (conf, bbox) in enumerate(zip(result['confidences'], result['bounding_boxes']))
-            ],
-            'model': model_name,
-            'confidence_threshold': confidence,
-            'sahi': {
-                'enabled': use_sahi,
-                'slice_size': slice_size,
-                'slice_overlap': slice_overlap,
-            } if use_sahi else {'enabled': False},
-        }
-
-        # Add annotated image if requested
-        if annotate:
-            annotated = counter.visualize_result(temp_path, show_count=True)
-            response['annotated_image'] = 'data:image/jpeg;base64,' + image_to_base64(annotated)
-
-        return jsonify(response)
+        return jsonify(build_response(counter, result, temp_path, options, annotate))
 
     except Exception as e:
         return jsonify({'error': str(e)}), 500
@@ -215,7 +256,7 @@ def detect_from_url():
     JSON body:
         - url: URL of the image
         - model: YOLO model name (optional)
-        - confidence: minimum confidence (optional)
+        - confidence, strategy, stage_only, stage_distance: see /api/detect
     """
     import urllib.request
 
@@ -223,11 +264,10 @@ def detect_from_url():
     if not data or 'url' not in data:
         return jsonify({'error': 'No URL provided'}), 400
 
-    model_name = data.get('model', 'yolov8n.pt')
-    confidence = float(data.get('confidence', 0.25))
-    use_sahi = bool(data.get('sahi', False))
-    slice_size = int(data.get('slice_size', 640))
-    slice_overlap = float(data.get('slice_overlap', 0.2))
+    try:
+        options = parse_options(data)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
 
     temp_path = None
     try:
@@ -237,33 +277,10 @@ def detect_from_url():
             temp_path = tmp.name
 
         # Run detection
-        counter = get_model(
-            model_name, confidence, use_sahi, slice_size, slice_overlap
-        )
+        counter = get_model(**options)
         result = counter.count_persons(temp_path, save_output=False)
 
-        # Get annotated image
-        annotated = counter.visualize_result(temp_path, show_count=True)
-
-        return jsonify({
-            'success': True,
-            'person_count': result['person_count'],
-            'detections': [
-                {
-                    'id': i + 1,
-                    'confidence': conf,
-                    'bbox': bbox
-                }
-                for i, (conf, bbox) in enumerate(zip(result['confidences'], result['bounding_boxes']))
-            ],
-            'model': model_name,
-            'sahi': {
-                'enabled': use_sahi,
-                'slice_size': slice_size,
-                'slice_overlap': slice_overlap,
-            } if use_sahi else {'enabled': False},
-            'annotated_image': 'data:image/jpeg;base64,' + image_to_base64(annotated)
-        })
+        return jsonify(build_response(counter, result, temp_path, options, True))
 
     except Exception as e:
         return jsonify({'error': str(e)}), 500
@@ -295,7 +312,7 @@ if __name__ == '__main__':
     parser.add_argument('--host', default='0.0.0.0', help='Host to bind to')
     parser.add_argument('--port', type=int, default=5000, help='Port to listen on')
     parser.add_argument('--debug', action='store_true', help='Enable debug mode')
-    parser.add_argument('--preload', help='Preload a model (e.g., yolov8n.pt)')
+    parser.add_argument('--preload', help='Preload a model (e.g., yolo26m.pt)')
 
     args = parser.parse_args()
 

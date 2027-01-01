@@ -5,8 +5,9 @@ Orchester & Zuschauer Personenzähler
 Ein Tool zur Zählung von Personen auf Fotos von Orchestern oder Zuschauerräumen
 unter Verwendung von YOLO (You Only Look Once) für die Objekterkennung.
 
-Optional: SAHI (Slicing Aided Hyper Inference) für die zuverlässige Erkennung
-vieler kleiner Personen auf hochauflösenden Bildern.
+Das Standardverfahren ("orchestra", siehe orchestra.py) passt Kacheln an die
+Personengröße an und trennt Bühne und Publikum. Alternativ stehen die einfache
+Ganzbild-Erkennung ("full") und SAHI ("sahi") zur Verfügung.
 """
 
 import argparse
@@ -19,6 +20,12 @@ import numpy as np
 from PIL import Image
 from ultralytics import YOLO
 
+import orchestra
+
+STRATEGIES = ("orchestra", "full", "sahi")
+DEFAULT_MODEL = "yolo26m.pt"
+DEFAULT_CONFIDENCE = 0.15
+
 
 class PersonCounter:
     """Zählt Personen auf Bildern mit YOLO-Objekterkennung."""
@@ -28,32 +35,48 @@ class PersonCounter:
 
     def __init__(
         self,
-        model_name: str = "yolov8n.pt",
-        confidence: float = 0.25,
+        model_name: str = DEFAULT_MODEL,
+        confidence: float = DEFAULT_CONFIDENCE,
         use_sahi: bool = False,
         slice_height: int = 640,
         slice_width: int = 640,
         overlap_height_ratio: float = 0.2,
         overlap_width_ratio: float = 0.2,
         device: Optional[str] = None,
+        strategy: Optional[str] = None,
+        stage_only: bool = True,
+        stage_distance: float = orchestra.GROUP_DISTANCE,
     ):
         """
         Initialisiert den PersonCounter.
 
         Args:
-            model_name: Name des YOLO-Modells (z.B. yolov8n.pt, yolov8s.pt, yolov8m.pt)
+            model_name: Name des YOLO-Modells (z.B. yolo26n.pt, yolo26m.pt, yolo26x.pt)
             confidence: Mindest-Konfidenz für die Erkennung (0.0 - 1.0)
-            use_sahi: Wenn True, wird SAHI (sliced inference) für die Erkennung
-                kleiner Personen auf großen Bildern verwendet.
+            use_sahi: Kurzform für strategy="sahi".
             slice_height: Höhe der SAHI-Kacheln in Pixeln (nur bei use_sahi=True).
             slice_width: Breite der SAHI-Kacheln in Pixeln (nur bei use_sahi=True).
             overlap_height_ratio: Überlappung der Kacheln in Höhe (0.0-1.0).
             overlap_width_ratio: Überlappung der Kacheln in Breite (0.0-1.0).
             device: Gerät für die Inferenz ("cpu" / "cuda" / "mps"). None = auto.
+            strategy: "orchestra" (Standard), "full" (Ganzbild) oder "sahi".
+            stage_only: Nur Personen auf der Bühne zählen. False zählt auch das
+                Publikum. Wirkt nur bei strategy="orchestra".
+            stage_distance: Größter Abstand benachbarter Musiker in Personenhöhen.
+                Kleiner wählen, wenn Publikum mitgezählt wird, größer, wenn
+                Musiker am Rand fehlen.
         """
+        if strategy is None:
+            strategy = "sahi" if use_sahi else "orchestra"
+        if strategy not in STRATEGIES:
+            raise ValueError(f"Unbekanntes Verfahren: {strategy}. Möglich: {STRATEGIES}")
+
         self.model_name = model_name
         self.confidence = confidence
-        self.use_sahi = use_sahi
+        self.strategy = strategy
+        self.stage_only = stage_only
+        self.stage_distance = stage_distance
+        self.use_sahi = strategy == "sahi"
         self.slice_height = slice_height
         self.slice_width = slice_width
         self.overlap_height_ratio = overlap_height_ratio
@@ -128,38 +151,91 @@ class PersonCounter:
 
         return confidences, bboxes
 
-    def _draw_detections(
-        self,
-        image: np.ndarray,
-        bboxes: list,
-        confidences: list,
-    ) -> np.ndarray:
-        """Zeichnet Bounding-Boxes mit Konfidenzwerten auf ein Bild."""
+    def _predict_batch(self, images: list, size: int) -> list:
+        """Detektor-Schnittstelle für orchestra.count_orchestra."""
+        results = self.model(
+            images,
+            conf=min(self.confidence, orchestra.GROUPING_CONFIDENCE),
+            classes=[self.PERSON_CLASS_ID],
+            imgsz=size,
+            max_det=1000,
+            device=self.device,
+            verbose=False,
+        )
+        return [
+            (r.boxes.xyxy.cpu().numpy(), r.boxes.conf.cpu().numpy()) for r in results
+        ]
+
+    def _detect(self, image_path: str) -> dict:
+        """Führt die Erkennung mit dem gewählten Verfahren durch."""
+        stage_count = audience_count = None
+        audience_boxes: list = []
+
+        if self.strategy == "sahi":
+            confidences, bboxes = self._predict_sahi(image_path)
+        elif self.strategy == "full":
+            result = self.model(
+                image_path,
+                conf=self.confidence,
+                classes=[self.PERSON_CLASS_ID],  # Nur Personen erkennen
+                verbose=False,
+            )[0]
+            boxes = result.boxes
+            confidences = boxes.conf.cpu().numpy().tolist() if len(boxes) > 0 else []
+            bboxes = boxes.xyxy.cpu().numpy().tolist() if len(boxes) > 0 else []
+        else:
+            image = self._read_image(image_path)
+            boxes, scores, on_stage = orchestra.count_orchestra(
+                image, self._predict_batch, self.confidence, self.stage_distance
+            )
+            stage_count = int(on_stage.sum())
+            audience_count = int((~on_stage).sum())
+            if self.stage_only:
+                audience_boxes = boxes[~on_stage].tolist()
+                boxes, scores = boxes[on_stage], scores[on_stage]
+            confidences, bboxes = scores.tolist(), boxes.tolist()
+
+        return {
+            "image_path": str(image_path),
+            "person_count": len(bboxes),
+            "confidences": confidences,
+            "bounding_boxes": bboxes,
+            "stage_count": stage_count,
+            "audience_count": audience_count,
+            "audience_boxes": audience_boxes,
+            "output_path": None,
+            "strategy": self.strategy,
+            "used_sahi": self.use_sahi,
+        }
+
+    @staticmethod
+    def _read_image(image_path: str) -> np.ndarray:
+        image = cv2.imread(str(image_path))
+        if image is None:
+            raise ValueError(f"Bild konnte nicht gelesen werden: {image_path}")
+        return image
+
+    def _draw_detections(self, image: np.ndarray, result: dict) -> np.ndarray:
+        """Zeichnet gezählte Personen nummeriert ein, das Publikum dünn in Grau."""
         annotated = image.copy()
-        color = (0, 255, 0)
-        for bbox, conf in zip(bboxes, confidences):
+        scale = max(image.shape[:2]) / 2000
+        line = max(1, round(2 * scale))
+        font_scale = max(0.35, 0.5 * scale)
+
+        for bbox in result.get("audience_boxes", []):
             x1, y1, x2, y2 = (int(v) for v in bbox)
-            cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
-            label = f"person {conf:.2f}"
-            (tw, th), _ = cv2.getTextSize(
-                label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1
-            )
-            cv2.rectangle(
-                annotated,
-                (x1, max(0, y1 - th - 4)),
-                (x1 + tw + 4, y1),
-                color,
-                -1,
-            )
+            cv2.rectangle(annotated, (x1, y1), (x2, y2), (150, 150, 150), 1)
+
+        for number, bbox in enumerate(result["bounding_boxes"], 1):
+            x1, y1, x2, y2 = (int(v) for v in bbox)
+            cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 255, 0), line)
+            # Nummer an die Unterkante, damit die Köpfe zum Nachzählen frei bleiben
+            label = str(number)
+            (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, 1)
+            cv2.rectangle(annotated, (x1, y2 - th - 4), (x1 + tw + 4, y2), (0, 255, 0), -1)
             cv2.putText(
-                annotated,
-                label,
-                (x1 + 2, max(th, y1 - 2)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.5,
-                (0, 0, 0),
-                1,
-                cv2.LINE_AA,
+                annotated, label, (x1 + 2, y2 - 2),
+                cv2.FONT_HERSHEY_SIMPLEX, font_scale, (0, 0, 0), 1, cv2.LINE_AA,
             )
         return annotated
 
@@ -172,60 +248,22 @@ class PersonCounter:
             save_output: Ob das annotierte Bild gespeichert werden soll
 
         Returns:
-            Dictionary mit Zählergebnis und Details
+            Dictionary mit Zählergebnis und Details. ``stage_count`` und
+            ``audience_count`` sind nur beim Verfahren "orchestra" gesetzt.
         """
         image_path = Path(image_path)
         if not image_path.exists():
             raise FileNotFoundError(f"Bild nicht gefunden: {image_path}")
 
-        if self.use_sahi:
-            confidences, bboxes = self._predict_sahi(str(image_path))
-            person_count = len(bboxes)
+        result = self._detect(str(image_path))
 
-            output_path = None
-            if save_output:
-                image = cv2.imread(str(image_path))
-                annotated_frame = self._draw_detections(
-                    image, bboxes, confidences
-                )
-                output_path = (
-                    image_path.parent
-                    / f"{image_path.stem}_counted{image_path.suffix}"
-                )
-                cv2.imwrite(str(output_path), annotated_frame)
-        else:
-            # YOLO-Inferenz durchführen
-            results = self.model(
-                str(image_path),
-                conf=self.confidence,
-                classes=[self.PERSON_CLASS_ID],  # Nur Personen erkennen
-                verbose=False
-            )
+        if save_output:
+            output_path = image_path.parent / f"{image_path.stem}_counted{image_path.suffix}"
+            annotated = self._draw_detections(self._read_image(str(image_path)), result)
+            cv2.imwrite(str(output_path), annotated)
+            result["output_path"] = str(output_path)
 
-            result = results[0]
-            boxes = result.boxes
-
-            # Personen zählen
-            person_count = len(boxes)
-
-            # Konfidenzwerte und Bounding-Boxen extrahieren
-            confidences = boxes.conf.cpu().numpy().tolist() if len(boxes) > 0 else []
-            bboxes = boxes.xyxy.cpu().numpy().tolist() if len(boxes) > 0 else []
-
-            output_path = None
-            if save_output:
-                output_path = image_path.parent / f"{image_path.stem}_counted{image_path.suffix}"
-                annotated_frame = result.plot()
-                cv2.imwrite(str(output_path), annotated_frame)
-
-        return {
-            "image_path": str(image_path),
-            "person_count": person_count,
-            "confidences": confidences,
-            "bounding_boxes": bboxes,
-            "output_path": str(output_path) if output_path else None,
-            "used_sahi": self.use_sahi,
-        }
+        return result
 
     def count_persons_in_directory(
         self,
@@ -275,7 +313,8 @@ class PersonCounter:
         self,
         image_path: str,
         output_path: Optional[str] = None,
-        show_count: bool = True
+        show_count: bool = True,
+        result: Optional[dict] = None,
     ) -> np.ndarray:
         """
         Visualisiert die Erkennungsergebnisse mit Bounding-Boxes.
@@ -284,26 +323,15 @@ class PersonCounter:
             image_path: Pfad zum Eingabebild
             output_path: Optionaler Pfad zum Speichern des Ergebnisses
             show_count: Ob die Gesamtzahl angezeigt werden soll
+            result: Ergebnis von count_persons, um die Erkennung nicht zu wiederholen
 
         Returns:
             Annotiertes Bild als numpy-Array
         """
-        if self.use_sahi:
-            confidences, bboxes = self._predict_sahi(image_path)
-            image = cv2.imread(image_path)
-            annotated_frame = self._draw_detections(image, bboxes, confidences)
-            person_count = len(bboxes)
-        else:
-            results = self.model(
-                image_path,
-                conf=self.confidence,
-                classes=[self.PERSON_CLASS_ID],
-                verbose=False
-            )
-
-            result = results[0]
-            annotated_frame = result.plot()
-            person_count = len(result.boxes)
+        if result is None:
+            result = self._detect(image_path)
+        annotated_frame = self._draw_detections(self._read_image(image_path), result)
+        person_count = result["person_count"]
 
         if show_count:
             # Zähler-Text hinzufügen
@@ -378,9 +406,9 @@ def main():
 Beispiele:
   python person_counter.py foto.jpg
   python person_counter.py konzert.png --save
-  python person_counter.py ./bilder/ --model yolov8m.pt --confidence 0.3
+  python person_counter.py ./bilder/ --model yolo26x.pt --confidence 0.3
   python person_counter.py orchester.jpg --save --output ergebnis.jpg
-  python person_counter.py grosses_orchester.jpg --sahi --save
+  python person_counter.py konzertsaal.jpg --all       (Publikum mitzählen)
         """
     )
 
@@ -390,14 +418,14 @@ Beispiele:
     )
     parser.add_argument(
         "--model", "-m",
-        default="yolov8n.pt",
-        help="YOLO-Modell (yolov8n.pt=schnell, yolov8m.pt=ausgewogen, yolov8x.pt=genau)"
+        default=DEFAULT_MODEL,
+        help="YOLO-Modell (yolo26n.pt=schnell, yolo26m.pt=Standard, yolo26x.pt=groß)"
     )
     parser.add_argument(
         "--confidence", "-c",
         type=float,
-        default=0.25,
-        help="Mindest-Konfidenz für Erkennung (0.0-1.0, Standard: 0.25)"
+        default=DEFAULT_CONFIDENCE,
+        help=f"Mindest-Konfidenz für Erkennung (0.0-1.0, Standard: {DEFAULT_CONFIDENCE})"
     )
     parser.add_argument(
         "--save", "-s",
@@ -414,10 +442,27 @@ Beispiele:
         help="Weniger Ausgaben"
     )
     parser.add_argument(
+        "--strategy",
+        choices=STRATEGIES,
+        help="Zählverfahren: orchestra (Standard), full (Ganzbild) oder sahi"
+    )
+    parser.add_argument(
+        "--all", "-a",
+        action="store_true",
+        help="Alle Personen zählen, nicht nur die auf der Bühne"
+    )
+    parser.add_argument(
+        "--stage-distance",
+        type=float,
+        default=orchestra.GROUP_DISTANCE,
+        help="Größter Abstand benachbarter Musiker in Personenhöhen (Standard: "
+             f"{orchestra.GROUP_DISTANCE}). Kleiner, wenn Publikum mitgezählt wird, "
+             "größer, wenn Musiker am Rand fehlen"
+    )
+    parser.add_argument(
         "--sahi",
         action="store_true",
-        help="SAHI (sliced inference) aktivieren für bessere Erkennung "
-             "kleiner Personen auf großen Bildern"
+        help="Kurzform für --strategy sahi"
     )
     parser.add_argument(
         "--slice-size",
@@ -443,6 +488,9 @@ Beispiele:
         slice_width=args.slice_size,
         overlap_height_ratio=args.slice_overlap,
         overlap_width_ratio=args.slice_overlap,
+        strategy=args.strategy,
+        stage_only=not args.all,
+        stage_distance=args.stage_distance,
     )
 
     input_path = Path(args.input)
@@ -452,13 +500,16 @@ Beispiele:
         result = counter.count_persons(str(input_path), save_output=args.save)
 
         if args.output:
-            counter.visualize_result(str(input_path), args.output)
+            counter.visualize_result(str(input_path), args.output, result=result)
             result["output_path"] = args.output
 
         print(f"\n{'=' * 40}")
         print(f"Bild: {result['image_path']}")
         print(f"Erkannte Personen: {result['person_count']}")
-        if result.get('used_sahi'):
+        if result['stage_count'] is not None:
+            print(f"Davon auf der Bühne: {result['stage_count']}" if args.all
+                  else f"Nicht mitgezählt (Publikum): {result['audience_count']}")
+        elif result['used_sahi']:
             print("Modus: SAHI (sliced inference)")
 
         if result['confidences'] and not args.quiet:

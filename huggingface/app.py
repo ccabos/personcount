@@ -1,142 +1,91 @@
 """
-YOLO Person Counter - Hugging Face Spaces Edition
+Orchester-Personenzähler - Hugging Face Spaces Edition
 
-Supports two inference modes:
-  - Standard YOLO (fast)
-  - SAHI sliced inference (slower, much better for large images with many
-    small persons, e.g. wide orchestra or audience photos)
+Verfahren:
+  - Orchester (Standard): größenangepasste Kacheln, Trennung von Bühne und
+    Publikum, siehe orchestra.py
+  - Ganzbild: eine YOLO-Inferenz über das ganze Bild, schnell, aber nur für
+    kleine Gruppen geeignet
 """
 
+import cv2
 import gradio as gr
 import numpy as np
-import cv2
 from ultralytics import YOLO
 
-# Model caches
+import orchestra
+
+MODELS = ["yolo26n.pt", "yolo26s.pt", "yolo26m.pt"]
+DEFAULT_MODEL = "yolo26s.pt"
+
+ORCHESTRA = "Orchester (nur Bühne)"
+EVERYONE = "Orchester (alle Personen)"
+FULL = "Ganzbild (schnell, kleine Gruppen)"
+
 yolo_models = {}
-sahi_models = {}
 
 
 def get_yolo(model_name):
-    """Load and cache a plain YOLO model."""
+    """Load and cache a YOLO model."""
     if model_name not in yolo_models:
         print(f"Loading YOLO model: {model_name}")
         yolo_models[model_name] = YOLO(model_name)
-        print(f"YOLO model {model_name} loaded!")
     return yolo_models[model_name]
 
 
-def get_sahi(model_name, confidence):
-    """Load and cache a SAHI detector wrapping the YOLO weights."""
-    from sahi import AutoDetectionModel
-
-    key = (model_name, round(confidence, 3))
-    if key in sahi_models:
-        return sahi_models[key]
-
-    last_error = None
-    for model_type in ("ultralytics", "yolov8"):
-        try:
-            print(f"Loading SAHI model ({model_type}): {model_name}")
-            detector = AutoDetectionModel.from_pretrained(
-                model_type=model_type,
-                model_path=model_name,
-                confidence_threshold=confidence,
-                device="cpu",
-            )
-            sahi_models[key] = detector
-            print("SAHI model loaded!")
-            return detector
-        except Exception as exc:
-            last_error = exc
-            continue
-    raise RuntimeError(f"Could not initialize SAHI detector: {last_error}")
+def make_predictor(model, confidence):
+    """Adapt a YOLO model to the interface expected by orchestra.py."""
+    def predict(images, size):
+        results = model(
+            images, conf=confidence, classes=[0], imgsz=size, max_det=1000, verbose=False
+        )
+        return [(r.boxes.xyxy.cpu().numpy(), r.boxes.conf.cpu().numpy()) for r in results]
+    return predict
 
 
-def _draw(image, bboxes, scores):
+def draw(image, boxes, audience):
+    """Number the counted persons, show the audience as thin gray boxes."""
     annotated = image.copy()
-    color = (0, 255, 0)
-    for bbox, score in zip(bboxes, scores):
-        x1, y1, x2, y2 = (int(v) for v in bbox)
-        cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
-        label = f"{score:.2f}"
-        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
-        cv2.rectangle(annotated, (x1, max(0, y1 - th - 4)),
-                      (x1 + tw + 4, y1), color, -1)
-        cv2.putText(annotated, label, (x1 + 2, max(th, y1 - 2)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1, cv2.LINE_AA)
+    scale = max(image.shape[:2]) / 2000
+    line, font_scale = max(1, round(2 * scale)), max(0.35, 0.5 * scale)
+    for x1, y1, x2, y2 in audience.astype(int).tolist():
+        cv2.rectangle(annotated, (x1, y1), (x2, y2), (150, 150, 150), 1)
+    for number, (x1, y1, x2, y2) in enumerate(boxes.astype(int).tolist(), 1):
+        cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 255, 0), line)
+        label = str(number)
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, 1)
+        cv2.rectangle(annotated, (x1, y2 - th - 4), (x1 + tw + 4, y2), (0, 255, 0), -1)
+        cv2.putText(annotated, label, (x1 + 2, y2 - 2), cv2.FONT_HERSHEY_SIMPLEX,
+                    font_scale, (0, 0, 0), 1, cv2.LINE_AA)
     return annotated
 
 
-# Pre-load default model
-get_yolo("yolov8n.pt")
-
-
-def count_persons(image, model_name, confidence, use_sahi, slice_size, slice_overlap):
+def count_persons(image, model_name, method, confidence, stage_distance):
     """Detect and count persons in an image."""
     if image is None:
         return None, "Bitte laden Sie ein Bild hoch."
 
     try:
-        if use_sahi:
-            from sahi.predict import get_sliced_prediction
+        # Gradio liefert RGB, Ultralytics erwartet bei Arrays BGR
+        bgr = np.ascontiguousarray(image[:, :, ::-1])
+        model = get_yolo(model_name)
+        audience = np.zeros((0, 4))
 
-            detector = get_sahi(model_name, confidence)
-            prediction = get_sliced_prediction(
-                image,
-                detector,
-                slice_height=int(slice_size),
-                slice_width=int(slice_size),
-                overlap_height_ratio=float(slice_overlap),
-                overlap_width_ratio=float(slice_overlap),
-                verbose=0,
-            )
-            bboxes, scores = [], []
-            for obj in prediction.object_prediction_list:
-                if obj.category.id != 0:  # COCO person
-                    continue
-                bboxes.append(obj.bbox.to_xyxy())
-                scores.append(float(obj.score.value))
-
-            person_count = len(bboxes)
-            # Gradio passes RGB; OpenCV draw also expects 3-channel arrays
-            annotated = _draw(image, bboxes, scores)
-            mode = f"SAHI ({int(slice_size)}px, {float(slice_overlap):.0%} overlap)"
+        if method == FULL:
+            boxes, _ = make_predictor(model, confidence)([bgr], 640)[0]
         else:
-            model = get_yolo(model_name)
-            results = model(image, conf=confidence, classes=[0], verbose=False)
-            result = results[0]
-            boxes = result.boxes
-            person_count = len(boxes)
-            annotated = result.plot()
-            scores = boxes.conf.cpu().numpy().tolist() if person_count else []
-            mode = "Standard YOLO"
-
-        # Add count overlay
-        h, w = annotated.shape[:2]
-        text = f"{person_count} Personen"
-        font = cv2.FONT_HERSHEY_SIMPLEX
-        font_scale = max(0.8, min(w, h) / 500)
-        thickness = max(2, int(font_scale * 2))
-        (text_w, text_h), _ = cv2.getTextSize(text, font, font_scale, thickness)
-
-        cv2.rectangle(annotated, (10, 10), (text_w + 30, text_h + 30), (0, 0, 0), -1)
-        cv2.rectangle(annotated, (10, 10), (text_w + 30, text_h + 30), (0, 255, 0), 2)
-        cv2.putText(annotated, text, (20, text_h + 20), font, font_scale,
-                    (0, 255, 0), thickness)
-
-        if person_count == 0:
-            result_text = f"Keine Personen erkannt.\nModus: {mode}"
-        else:
-            avg_conf = (sum(scores) / len(scores)) * 100 if scores else 0.0
-            result_text = (
-                f"{person_count} Personen erkannt\n"
-                f"Modell: {model_name}\n"
-                f"Modus: {mode}\n"
-                f"Konfidenz: {avg_conf:.1f}%"
+            predict = make_predictor(model, min(confidence, orchestra.GROUPING_CONFIDENCE))
+            boxes, _, on_stage = orchestra.count_orchestra(
+                bgr, predict, confidence, stage_distance
             )
+            if method == ORCHESTRA:
+                boxes, audience = boxes[on_stage], boxes[~on_stage]
 
-        return annotated, result_text
+        lines = [f"{len(boxes)} Personen gezählt"]
+        if method == ORCHESTRA:
+            lines.append(f"Nicht mitgezählt (Publikum): {len(audience)}")
+        lines += [f"Verfahren: {method}", f"Modell: {model_name}"]
+        return draw(image, boxes, audience), "\n".join(lines)
 
     except Exception as e:
         return None, f"Fehler: {str(e)}"
@@ -146,15 +95,13 @@ demo = gr.Interface(
     fn=count_persons,
     inputs=[
         gr.Image(label="Bild hochladen", type="numpy"),
-        gr.Dropdown(
-            choices=["yolov8n.pt", "yolov8s.pt", "yolov8m.pt"],
-            value="yolov8n.pt",
-            label="Modell (n=schnell, m=genau)"
-        ),
-        gr.Slider(minimum=0.1, maximum=0.9, value=0.25, step=0.05, label="Konfidenz"),
-        gr.Checkbox(value=False, label="SAHI aktivieren (für große Bilder mit vielen kleinen Personen)"),
-        gr.Slider(minimum=256, maximum=1280, value=640, step=64, label="SAHI Kachelgröße (px)"),
-        gr.Slider(minimum=0.0, maximum=0.5, value=0.2, step=0.05, label="SAHI Überlappung"),
+        gr.Dropdown(choices=MODELS, value=DEFAULT_MODEL,
+                    label="Modell (n=schnell, m=am genauesten)"),
+        gr.Radio(choices=[ORCHESTRA, EVERYONE, FULL], value=ORCHESTRA, label="Verfahren"),
+        gr.Slider(minimum=0.1, maximum=0.9, value=0.1, step=0.05, label="Konfidenz"),
+        gr.Slider(minimum=0.8, maximum=2.0, value=orchestra.GROUP_DISTANCE, step=0.05,
+                  label="Gruppenabstand (kleiner, wenn Publikum mitgezählt wird; "
+                        "größer, wenn Musiker am Rand fehlen)"),
     ],
     outputs=[
         gr.Image(label="Ergebnis"),
@@ -162,9 +109,9 @@ demo = gr.Interface(
     ],
     title="🎻 Orchester Personenzähler",
     description=(
-        "Laden Sie ein Foto hoch, um Personen zu zählen. Verwendet YOLOv8.\n"
-        "Für hochauflösende Bilder mit vielen kleinen Personen "
-        "(z.B. ganzes Orchester oder Zuschauerraum) **SAHI aktivieren**."
+        "Laden Sie ein Foto hoch, um die Personen auf der Bühne zu zählen. "
+        "Das Publikum wird erkannt und getrennt ausgewiesen. Am besten das Foto "
+        "in voller Auflösung verwenden."
     ),
     flagging_mode="never"
 )
